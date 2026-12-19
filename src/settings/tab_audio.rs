@@ -392,10 +392,10 @@ pub(crate) unsafe fn tick_vu_meter(hwnd: HWND, st: &mut SettingsState) {
             st.vu_smoothed = 0.0;
         }
         // Skip GDI repaints completely while the meter is resting at silence.
-        if (st.vu_smoothed - prev).abs() >= 0.001 || (st.vu_smoothed == 0.0 && prev > 0.0) {
-            if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
-                let _ = InvalidateRect(Some(vu), None, false);
-            }
+        if ((st.vu_smoothed - prev).abs() >= 0.001 || (st.vu_smoothed == 0.0 && prev > 0.0))
+            && let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER)
+        {
+            let _ = InvalidateRect(Some(vu), None, false);
         }
     }
 }
