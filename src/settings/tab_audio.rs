@@ -381,16 +381,21 @@ pub(crate) unsafe fn tick_vu_meter(hwnd: HWND, st: &mut SettingsState) {
             0.0
         };
         // Fast attack, smooth decay for pleasant real-time VU ballistics.
-        st.vu_smoothed = if raw >= st.vu_smoothed {
-            st.vu_smoothed * 0.35 + raw * 0.65
+        let prev = st.vu_smoothed;
+        // 60 Hz exponential smoothing for silky meter animation.
+        st.vu_smoothed = if raw >= prev {
+            prev * 0.55 + raw * 0.45
         } else {
-            st.vu_smoothed * 0.78 + raw * 0.22
+            prev * 0.88 + raw * 0.12
         };
         if st.vu_smoothed < 0.002 {
             st.vu_smoothed = 0.0;
         }
-        if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
-            let _ = InvalidateRect(Some(vu), None, false);
+        // Skip GDI repaints completely while the meter is resting at silence.
+        if (st.vu_smoothed - prev).abs() >= 0.001 || (st.vu_smoothed == 0.0 && prev > 0.0) {
+            if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
+                let _ = InvalidateRect(Some(vu), None, false);
+            }
         }
     }
 }

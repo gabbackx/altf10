@@ -14,6 +14,7 @@ use crate::types::PipelineStatus;
 
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
+    video_reset: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
     threads: Vec<JoinHandle<()>>,
@@ -29,6 +30,7 @@ impl Pipeline {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let video_reset = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(cfg.mic_muted));
         let mic_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let status = Arc::new(Mutex::new(PipelineStatus::default()));
@@ -38,10 +40,11 @@ impl Pipeline {
         {
             let ring = Arc::clone(&ring);
             let stop = Arc::clone(&stop);
+            let video_reset = Arc::clone(&video_reset);
             let status_for_thread = Arc::clone(&status);
             match thread::Builder::new()
                 .name("altf10-video".to_string())
-                .spawn(move || capture::run(video_cfg, ring, stop, status_for_thread))
+                .spawn(move || capture::run(video_cfg, ring, stop, video_reset, status_for_thread))
             {
                 Ok(handle) => threads.push(handle),
                 Err(e) => {
@@ -72,11 +75,18 @@ impl Pipeline {
 
         Self {
             stop,
+            video_reset,
             mic_muted,
             mic_level,
             threads,
             status,
         }
+    }
+
+    /// Ask the video capture thread to recreate its capture/encode session (e.g. after `WM_DISPLAYCHANGE`)
+    /// without tearing down WASAPI audio capture.
+    pub fn request_video_reset(&self) {
+        self.video_reset.store(true, Ordering::Release);
     }
 
     /// Hot-toggle microphone mute in captured clips without restarting WASAPI or touching Windows volume.

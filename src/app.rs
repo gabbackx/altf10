@@ -557,11 +557,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                         TIMER_DISPLAY_CHANGE => {
                             let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGE);
-                            if !st.is_effectively_paused() && st.pipeline.is_some() {
+                            if !st.is_effectively_paused()
+                                && let Some(ref pipeline) = st.pipeline
+                            {
                                 crate::log_info!(
-                                    "Display topology changed (WM_DISPLAYCHANGE); restarting capture pipeline"
+                                    "Display topology changed (WM_DISPLAYCHANGE); resetting video capture session"
                                 );
-                                restart_pipeline(st);
+                                pipeline.request_video_reset();
                                 refresh_tray_status(st, true);
                                 if settings::is_open() {
                                     settings::update_live_status(&live_status_text(st));
@@ -1658,7 +1660,10 @@ unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
             .map(|r| (r.buffered_seconds(), r.allocated_bytes() / (1024 * 1024)))
             .unwrap_or((0, 0));
 
-        let ram_mb = process_ram_mb().unwrap_or(ring_alloc_mb);
+        let raw_ram_mb = process_ram_mb().unwrap_or(ring_alloc_mb);
+        // Quantize tray RAM readout to 10 MB steps so ±1 MB fluctuations don't trigger
+        // synchronous `Shell_NotifyIconW` RPCs to `explorer.exe` every 2 seconds.
+        let ram_mb = ((raw_ram_mb + 5) / 10) * 10;
         let ram_unit = if fr { "Mo RAM" } else { "MB RAM" };
 
         let tip = if status.active {

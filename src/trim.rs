@@ -931,7 +931,23 @@ pub fn trim_mp4(
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, output_path) {
+    // Retry atomic rename briefly to ride out transient Windows Defender / search indexer locks.
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, output_path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }

@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
@@ -1374,6 +1374,32 @@ pub fn apply_window_theme(hwnd: HWND, theme: ThemePref) {
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        // Windows 11 Deep Black OLED titlebar (#000000) + subtle logo-violet 1px window border.
+        let caption_color: u32 = if dark.as_bool() {
+            0x0000_0000 // Pure OLED black
+        } else {
+            DWMWA_COLOR_DEFAULT
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_color as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let border_color: u32 = if dark.as_bool() {
+            // Subtle violet tint matching the altf10 logo (#6D5BFA -> COLORREF 0x00BBGGRR)
+            (74u32) | (60u32 << 8) | (156u32 << 16)
+        } else {
+            DWMWA_COLOR_DEFAULT
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_color as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
         );
     }
 }

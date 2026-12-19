@@ -25,7 +25,8 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, ERROR_SUCCESS, HANDLE, HMODULE, LUID, POINT, RECT, TRUE, WAIT_OBJECT_0,
+    CloseHandle, E_ACCESSDENIED, E_FAIL, ERROR_SUCCESS, HANDLE, HMODULE, LUID, POINT, RECT, TRUE,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -53,14 +54,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
     IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
+    DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
@@ -73,7 +76,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowRect, MONITORINFOF_PRIMARY,
+};
 use windows::core::{Error, HRESULT, IInspectable, Interface, PCWSTR, Result};
 
 use crate::clock::{self, MILLISECOND, SECOND};
@@ -614,6 +619,7 @@ struct VideoProcessorConverter {
     processor: ID3D11VideoProcessor,
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     vpiv_cache: Vec<(usize, ID3D11VideoProcessorInputView)>,
+    direct_vpiv_unsupported: bool,
     fallback_bgra: Option<ID3D11Texture2D>,
     fallback_vpiv: Option<ID3D11VideoProcessorInputView>,
     next_slot: usize,
@@ -789,6 +795,7 @@ impl VideoProcessorConverter {
             processor,
             nv12_pool,
             vpiv_cache: Vec::with_capacity(4),
+            direct_vpiv_unsupported: false,
             fallback_bgra: None,
             fallback_vpiv: None,
             next_slot: 0,
@@ -863,25 +870,32 @@ impl VideoProcessorConverter {
         };
 
         let src_res: ID3D11Resource = src_bgra.cast()?;
-        let mut vpiv_opt: Option<ID3D11VideoProcessorInputView> = None;
-        if unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                &src_res,
-                &self.enumerator,
-                &vpiv_desc,
-                Some(&mut vpiv_opt),
-            )
-        }
-        .is_ok()
-            && let Some(vpiv) = vpiv_opt
-        {
-            if cache_view {
-                if self.vpiv_cache.len() >= 4 {
-                    self.vpiv_cache.remove(0);
-                }
-                self.vpiv_cache.push((tex_ptr, vpiv.clone()));
+        if !self.direct_vpiv_unsupported {
+            let mut vpiv_opt: Option<ID3D11VideoProcessorInputView> = None;
+            if unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &src_res,
+                    &self.enumerator,
+                    &vpiv_desc,
+                    Some(&mut vpiv_opt),
+                )
             }
-            return Ok(vpiv);
+            .is_ok()
+                && let Some(vpiv) = vpiv_opt
+            {
+                if cache_view {
+                    if self.vpiv_cache.len() >= 4 {
+                        self.vpiv_cache.remove(0);
+                    }
+                    self.vpiv_cache.push((tex_ptr, vpiv.clone()));
+                }
+                return Ok(vpiv);
+            }
+            // Remember direct-view rejection on ephemeral DXGI surfaces so we don't retry
+            // a failing COM call 60 times per second.
+            if !cache_view {
+                self.direct_vpiv_unsupported = true;
+            }
         }
 
         // Driver rejected VPIV directly on the captured texture (rare): copy once on GPU.
@@ -972,6 +986,8 @@ struct CapturedFrame {
     /// Must be `false` for ephemeral DXGI desktop textures (released before `ReleaseFrame`)
     /// and for old WGC frames emitted right as the WGC pool is recreated on resize.
     cache_view: bool,
+    /// `true` when the desktop image itself was presented/updated (vs cursor-only movement).
+    desktop_updated: bool,
     /// Optional DXGI `ReleaseFrame` guard for zero-copy direct desktop capture.
     /// MUST be declared AFTER `tex` so Rust's declaration-order field drop guarantees
     /// `tex` is released strictly BEFORE `IDXGIOutputDuplication::ReleaseFrame`.
@@ -1250,6 +1266,7 @@ impl WgcBackend {
             width,
             height,
             cache_view: !pool_recreated,
+            desktop_updated: true,
             dupl_guard: None,
         }))
     }
@@ -1316,12 +1333,21 @@ impl DxgiBackend {
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        output: &IDXGIOutput,
+        target: &OutputTarget,
         capture_cursor: bool,
     ) -> Result<Self> {
-        let output1: IDXGIOutput1 = output.cast()?;
+        let output1: IDXGIOutput1 = target.output.cast()?;
         let duplication = unsafe { output1.DuplicateOutput(device)? };
         let desc = unsafe { duplication.GetDesc() };
+        log_info!(
+            "DXGI Desktop Duplication opened on {}: mode={}x{}, desktop={}x{}, format={:?}",
+            target.info.name,
+            desc.ModeDesc.Width,
+            desc.ModeDesc.Height,
+            target.info.width,
+            target.info.height,
+            desc.ModeDesc.Format
+        );
         let gpu_cursor = if capture_cursor {
             match GpuCursorOverlay::new(device, context) {
                 Ok(g) => Some(g),
@@ -1534,6 +1560,7 @@ impl DxgiBackend {
                             width: self.width,
                             height: self.height,
                             cache_view: true,
+                            desktop_updated,
                             dupl_guard: None,
                         });
                     }
@@ -1549,6 +1576,7 @@ impl DxgiBackend {
                             width: self.width,
                             height: self.height,
                             cache_view: true,
+                            desktop_updated,
                             dupl_guard: None,
                         });
                     }
@@ -1580,6 +1608,7 @@ impl DxgiBackend {
                         width: self.width,
                         height: self.height,
                         cache_view: false,
+                        desktop_updated,
                         dupl_guard: Some(release_guard),
                     });
                 }
@@ -1596,6 +1625,7 @@ impl DxgiBackend {
                         width: self.width,
                         height: self.height,
                         cache_view: true,
+                        desktop_updated: false,
                         dupl_guard: None,
                     });
                 }
@@ -2104,14 +2134,27 @@ impl CaptureBackend {
         context: &ID3D11DeviceContext,
         target: &OutputTarget,
         capture_cursor: bool,
+        allow_unavailable_wgc_fallback: bool,
     ) -> Result<Self> {
         match pref {
             CaptureBackendPref::Auto => {
-                match DxgiBackend::new(device, context, &target.output, capture_cursor) {
+                match DxgiBackend::new(device, context, target, capture_cursor) {
                     Ok(dxgi) => Ok(Self::Dxgi(Box::new(dxgi))),
+                    Err(e)
+                        if is_transient_dxgi_open_hr(e.code())
+                            && !(allow_unavailable_wgc_fallback
+                                && e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) =>
+                    {
+                        // Never silently downgrade to WGC on transient fullscreen/mode-switch
+                        // or secure-desktop errors: WGC forces DWM composition (breaking
+                        // Independent Flip & G-Sync).
+                        Err(e)
+                    }
                     Err(e) => {
                         log_info!(
-                            "DXGI Desktop Duplication unavailable ({e}); falling back to WGC"
+                            "DXGI Desktop Duplication unavailable on {} ({e}, hr=0x{:08X}); falling back to WGC",
+                            target.info.name,
+                            e.code().0 as u32
                         );
                         Ok(Self::Wgc(WgcBackend::new(
                             device,
@@ -2131,10 +2174,14 @@ impl CaptureBackend {
             CaptureBackendPref::Dxgi => Ok(Self::Dxgi(Box::new(DxgiBackend::new(
                 device,
                 context,
-                &target.output,
+                target,
                 capture_cursor,
             )?))),
         }
+    }
+
+    fn is_dxgi(&self) -> bool {
+        matches!(self, Self::Dxgi(_))
     }
 
     fn name(&self) -> &'static str {
@@ -2195,6 +2242,64 @@ fn is_device_loss_hr(hr: HRESULT) -> bool {
             | DXGI_ERROR_DRIVER_INTERNAL_ERROR
             | DXGI_ERROR_ACCESS_LOST
     )
+}
+
+/// Errors from `IDXGIOutput1::DuplicateOutput` that occur transiently during fullscreen
+/// mode switches, UAC/secure-desktop transitions, or session lock, where retrying DXGI
+/// is preferable to falling back to WGC (which forces DWM composition).
+fn is_transient_dxgi_open_hr(hr: HRESULT) -> bool {
+    matches!(
+        hr,
+        E_ACCESSDENIED
+            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | DXGI_ERROR_SESSION_DISCONNECTED
+            | DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+    )
+}
+
+/// Returns the foreground window handle if a non-shell app covers `target_hmonitor` in fullscreen.
+fn fullscreen_hwnd_on_monitor(target_hmonitor: HMONITOR) -> Option<isize> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_buf) as usize;
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return None;
+            }
+        }
+        let fg_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if fg_mon != target_hmonitor {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(target_hmonitor, &mut mi).as_bool() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let mon = mi.rcMonitor;
+        let covers = wr.left <= mon.left
+            && wr.top <= mon.top
+            && wr.right >= mon.right
+            && wr.bottom >= mon.bottom;
+        covers.then_some(hwnd.0 as isize)
+    }
 }
 
 /// Active GPU conversion + hardware encoding state tied to a concrete source resolution.
@@ -2475,6 +2580,7 @@ pub fn run(
     cfg: VideoCaptureConfig,
     ring: Arc<Mutex<RingBuffer>>,
     stop: Arc<AtomicBool>,
+    video_reset: Arc<AtomicBool>,
     status: Arc<Mutex<PipelineStatus>>,
 ) {
     // Keep the video capture/encode thread below normal priority so it never preempts games.
@@ -2499,8 +2605,14 @@ pub fn run(
     );
 
     let mut effective_cfg = cfg;
+    let mut stall_reset_hwnd: isize = 0;
+    let mut open_fail_streak: u32 = 0;
+    let mut last_open_fail_hr: Option<HRESULT> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        // Consume any pending WM_DISPLAYCHANGE reset since we are already opening a fresh session.
+        video_reset.store(false, Ordering::Release);
+
         update_status(
             &status,
             false,
@@ -2546,16 +2658,39 @@ pub fn run(
             }
         };
 
+        let allow_unavailable_wgc_fallback = open_fail_streak >= 12;
         let mut backend = match CaptureBackend::open(
             effective_cfg.backend,
             &device,
             &context,
             target,
             effective_cfg.capture_cursor,
+            allow_unavailable_wgc_fallback,
         ) {
-            Ok(b) => b,
+            Ok(b) => {
+                open_fail_streak = 0;
+                last_open_fail_hr = None;
+                b
+            }
             Err(e) => {
-                log_info!("Capture backend init failed ({e}); retrying in 1s");
+                open_fail_streak = open_fail_streak.saturating_add(1);
+                let hr = e.code();
+                let transient = is_transient_dxgi_open_hr(hr);
+                // Fast retry (250ms) for ~2s during fullscreen/mode switches, then back off to 1s
+                // (e.g. while the PC is locked with Win+L) so we don't spin or spam logs.
+                let retry_ms = if transient && open_fail_streak <= 8 {
+                    250
+                } else {
+                    1000
+                };
+                if last_open_fail_hr != Some(hr) {
+                    last_open_fail_hr = Some(hr);
+                    log_info!(
+                        "Capture backend init failed on {} ({e}, hr=0x{:08X}); retrying in {retry_ms}ms",
+                        target.info.name,
+                        hr.0 as u32
+                    );
+                }
                 update_status(
                     &status,
                     false,
@@ -2565,7 +2700,7 @@ pub fn run(
                     false,
                     format!("Capture init failed: {e}"),
                 );
-                sleep_interruptible(1000, &stop);
+                sleep_interruptible(retry_ms, &stop);
                 continue;
             }
         };
@@ -2624,11 +2759,14 @@ pub fn run(
             &device,
             &context,
             target.adapter_luid,
+            target.hmonitor,
             &target.gdi_device_name,
             &mut backend,
             &mut session,
             &ring,
             &stop,
+            &video_reset,
+            &mut stall_reset_hwnd,
             &status,
             timer.as_ref(),
         );
@@ -2678,11 +2816,14 @@ fn run_capture_loop(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     adapter_luid: LUID,
+    target_hmonitor: HMONITOR,
     gdi_name: &[u16; 32],
     backend: &mut CaptureBackend,
     session: &mut EncodeSession,
     ring: &Arc<Mutex<RingBuffer>>,
     stop: &AtomicBool,
+    video_reset: &AtomicBool,
+    stall_reset_hwnd: &mut isize,
     status: &Arc<Mutex<PipelineStatus>>,
     timer: Option<&HighResTimer>,
 ) -> Option<ResetReason> {
@@ -2690,6 +2831,7 @@ fn run_capture_loop(
     let gop_seconds = cfg.gop_seconds.max(1);
     let frame_interval = SECOND / fps as i64;
     let keepalive_interval = SECOND;
+    let stall_threshold = Duration::from_secs(3);
 
     let mut last_encode_pts: i64 = 0;
     let mut has_encoded = false;
@@ -2697,8 +2839,36 @@ fn run_capture_loop(
     let mut fps_window_start = Instant::now();
     let mut fps_encoded_count: u32 = 0;
     let mut last_reported_fps: u32 = 0;
+    let mut last_frame_at = Instant::now();
+    let mut last_stall_check_at = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        if video_reset.swap(false, Ordering::AcqRel) {
+            *stall_reset_hwnd = 0;
+            return Some(ResetReason::Capture(
+                "Display topology changed (WM_DISPLAYCHANGE)".to_string(),
+            ));
+        }
+
+        if backend.is_dxgi()
+            && last_frame_at.elapsed() >= stall_threshold
+            && last_stall_check_at.elapsed() >= Duration::from_secs(1)
+        {
+            last_stall_check_at = Instant::now();
+            match fullscreen_hwnd_on_monitor(target_hmonitor) {
+                Some(fg_hwnd) if fg_hwnd != *stall_reset_hwnd => {
+                    *stall_reset_hwnd = fg_hwnd;
+                    return Some(ResetReason::Capture(
+                        "DXGI output stalled after fullscreen transition".to_string(),
+                    ));
+                }
+                None => {
+                    *stall_reset_hwnd = 0;
+                }
+                Some(_) => {}
+            }
+        }
+
         if cfg.idle_frame_skip {
             // Pace to at most `cfg.fps` BEFORE acquiring the next frame so we never hold a
             // DXGI acquired frame (or WGC pool buffer) across a sleep and avoid double-acquiring.
@@ -2731,6 +2901,9 @@ fn run_capture_loop(
 
             match ev {
                 CaptureEvent::Frame(frame) => {
+                    if frame.desktop_updated {
+                        last_frame_at = Instant::now();
+                    }
                     if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
                             device,
@@ -2847,6 +3020,9 @@ fn run_capture_loop(
 
             match ev {
                 CaptureEvent::Frame(frame) => {
+                    if frame.desktop_updated {
+                        last_frame_at = Instant::now();
+                    }
                     if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
                             device,

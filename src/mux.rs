@@ -103,12 +103,23 @@ pub fn write_clip_mp4(clip: &ClipSnapshot, path: &Path) -> io::Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    // Retry atomic rename briefly to ride out transient Windows Defender / search indexer locks
+    // on freshly written MP4 temp files so a completed clip is never lost.
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
     }
 
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 /// Stream-mux a zero-copy `ClipSnapshot` into any `Write` sink in faststart order

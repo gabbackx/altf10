@@ -39,7 +39,10 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    WaitForSingleObject,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::audio_dsp::*;
@@ -1118,7 +1121,8 @@ fn with_sample_bytes(sample: &IMFSample, mut f: impl FnMut(&[u8])) {
 // ---------------------------------------------------------------------------
 
 /// Run the WASAPI capture threads, QPC-synchronized mixer, and AAC-LC encoders until `stop` is set.
-/// Audio threads intentionally stay at default `NORMAL` priority for glitch-free real-time capture.
+/// WASAPI capture threads stay at `NORMAL` priority for glitch-free real-time capture, while the
+/// buffered AAC mixer/encoder thread runs at `BELOW_NORMAL` so it never preempts foreground games.
 pub fn run(
     cfg: AudioCaptureConfig,
     ring: Arc<Mutex<RingBuffer>>,
@@ -1130,6 +1134,10 @@ pub fn run(
 
     if !cfg.record_system && !cfg.record_mic {
         return;
+    }
+
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 
     // Declaration order guarantees capture threads, watcher, and encoders drop before MFShutdown and CoUninitialize.
@@ -1243,6 +1251,9 @@ pub fn run(
     let mut mic_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut mix_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut pcm_frame = [0i16; AAC_FRAME_FLOATS];
+    // Reusable batch buffers so all AAC packets from a tick are committed under a single `ring.lock()`.
+    let mut pending_aac_bytes: Vec<u8> = Vec::with_capacity(4096);
+    let mut pending_aac_meta: Vec<(usize, i64, usize, usize)> = Vec::with_capacity(16);
 
     while !stop.load(Ordering::Relaxed) {
         let now = clock::now();
@@ -1271,6 +1282,8 @@ pub fn run(
             continue;
         }
 
+        pending_aac_bytes.clear();
+        pending_aac_meta.clear();
         let mut produced_frames = 0u32;
         while produced_frames < 8 {
             let frame_start_pts = origin_pts + samples_to_ticks(mix_sample_cursor);
@@ -1340,14 +1353,22 @@ pub fn run(
                 convert_f32_frame_to_i16(src, &mut pcm_frame);
 
                 encoders[track_idx].encode(&pcm_frame, frame_start_pts, |pts, slice| {
-                    if let Ok(mut guard) = ring.lock() {
-                        guard.push_audio_slice(track_idx, pts, true, slice);
-                    }
+                    let start = pending_aac_bytes.len();
+                    pending_aac_bytes.extend_from_slice(slice);
+                    pending_aac_meta.push((track_idx, pts, start, pending_aac_bytes.len()));
                 });
             }
 
             mix_sample_cursor += AAC_FRAME_SAMPLES as i64;
             produced_frames += 1;
+        }
+
+        if !pending_aac_meta.is_empty()
+            && let Ok(mut guard) = ring.lock()
+        {
+            for &(track_idx, pts, start, end) in &pending_aac_meta {
+                guard.push_audio_slice(track_idx, pts, true, &pending_aac_bytes[start..end]);
+            }
         }
 
         // Sleep until 2 AAC frames (~42.6 ms) are ready (capped to 42 ms for responsive shutdown).

@@ -24,8 +24,9 @@ use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, FillRect, HDC, HFONT, HGDIOBJ, InvalidateRect, OPAQUE, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, FillRect, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OPAQUE, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
@@ -44,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETICON,
+    WM_SETREDRAW, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN,
     WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
@@ -312,10 +313,22 @@ pub fn open_or_focus(
         let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi as u32);
         let win_w = rect.right - rect.left;
         let win_h = rect.bottom - rect.top;
-        let screen_w = GetSystemMetricsForDpi(SM_CXSCREEN, dpi as u32);
-        let screen_h = GetSystemMetricsForDpi(SM_CYSCREEN, dpi as u32);
-        let pos_x = ((screen_w - win_w) / 2).max(0);
-        let pos_y = ((screen_h - win_h) / 2).max(0);
+        // Center on the active monitor's work area (properly handles 4K & multi-monitor DPI setups).
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let (pos_x, pos_y) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let x = work.left + ((work.right - work.left) - win_w) / 2;
+            let y = work.top + ((work.bottom - work.top) - win_h) / 2;
+            (x.max(work.left), y.max(work.top))
+        } else {
+            let screen_w = GetSystemMetricsForDpi(SM_CXSCREEN, dpi as u32);
+            let screen_h = GetSystemMetricsForDpi(SM_CYSCREEN, dpi as u32);
+            (((screen_w - win_w) / 2).max(0), ((screen_h - win_h) / 2).max(0))
+        };
 
         let _ = SetWindowPos(
             hwnd,
@@ -563,6 +576,8 @@ unsafe fn switch_tab(hwnd: HWND, st: &mut SettingsState, tab: usize) {
     let groups: [&[i32]; 4] = [TAB_VIDEO_IDS, TAB_AUDIO_IDS, TAB_CLIPS_IDS, TAB_SYSTEM_IDS];
 
     unsafe {
+        // Freeze repaints across the batch of ~40 ShowWindow calls for zero-flicker tab switching.
+        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), Some(LPARAM(0)));
         for (idx, ids) in groups.iter().enumerate() {
             let cmd = if idx == st.active_tab { SW_SHOW } else { SW_HIDE };
             for &id in *ids {
@@ -577,11 +592,12 @@ unsafe fn switch_tab(hwnd: HWND, st: &mut SettingsState, tab: usize) {
                 }
             }
         }
+        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), Some(LPARAM(0)));
 
-        // Run the 20 Hz VU meter timer ONLY while Tab 1 (Audio) is active.
+        // Run the smooth ~60 Hz VU meter timer ONLY while Tab 1 (Audio) is active.
         if st.active_tab == 1 {
             if !st.vu_timer_active {
-                SetTimer(Some(hwnd), TIMER_VU, 50, None);
+                SetTimer(Some(hwnd), TIMER_VU, 16, None);
                 st.vu_timer_active = true;
             }
         } else if st.vu_timer_active {
@@ -589,11 +605,12 @@ unsafe fn switch_tab(hwnd: HWND, st: &mut SettingsState, tab: usize) {
             st.vu_timer_active = false;
         }
 
-        for &tab_id in &TAB_BUTTON_IDS {
-            if let Ok(btn) = GetDlgItem(Some(hwnd), tab_id) {
-                let _ = InvalidateRect(Some(btn), None, false);
-            }
-        }
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+        );
     }
 }
 
@@ -730,8 +747,9 @@ unsafe extern "system" fn settings_wnd_proc(
 
                     let dpi = st.dpi;
                     let s = |px: i32| -> i32 { scale_px(px, dpi) };
+                    let div_h = s(1).max(1);
 
-                    // Top live status banner surface
+                    // Top live status banner surface with subtle border and logo-violet left accent stripe.
                     let banner_rc = RECT {
                         left: s(PAD_X),
                         top: s(BANNER_TOP),
@@ -739,22 +757,30 @@ unsafe extern "system" fn settings_wnd_proc(
                         bottom: s(BANNER_BOTTOM),
                     };
                     FillRect(hdc, &banner_rc, st.theme.banner_brush);
+                    theme::draw_border_px(hdc, banner_rc, st.theme.divider_brush, div_h);
+                    let accent_bar = RECT {
+                        left: banner_rc.left,
+                        top: banner_rc.top,
+                        right: (banner_rc.left + s(3).max(2)).min(banner_rc.right),
+                        bottom: banner_rc.bottom,
+                    };
+                    FillRect(hdc, &accent_bar, st.theme.accent_brush);
 
-                    // 1px divider below tab bar
+                    // DPI-scaled divider below tab bar
                     let tab_div_rc = RECT {
                         left: s(PAD_X),
                         top: s(TAB_DIV_Y),
                         right: s(CLIENT_W - PAD_X),
-                        bottom: s(TAB_DIV_Y) + 1,
+                        bottom: s(TAB_DIV_Y) + div_h,
                     };
                     FillRect(hdc, &tab_div_rc, st.theme.divider_brush);
 
-                    // 1px divider above bottom action bar
+                    // DPI-scaled divider above bottom action bar
                     let bot_div_rc = RECT {
                         left: s(PAD_X),
                         top: s(BOT_DIV_Y),
                         right: s(CLIENT_W - PAD_X),
-                        bottom: s(BOT_DIV_Y) + 1,
+                        bottom: s(BOT_DIV_Y) + div_h,
                     };
                     FillRect(hdc, &bot_div_rc, st.theme.divider_brush);
                     return LRESULT(1);
@@ -915,6 +941,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let new_dpi = ((wparam.0 & 0xFFFF) as i32).max(96);
                     let old_dpi = st.dpi.max(96);
                     if new_dpi != old_dpi {
+                        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), Some(LPARAM(0)));
                         let (new_ui, new_bold) = create_ui_fonts(new_dpi);
                         let old_ui = st.font_ui;
                         let old_bold = st.font_bold;
@@ -936,14 +963,14 @@ unsafe extern "system" fn settings_wnd_proc(
                         if !old_bold.is_invalid() {
                             let _ = DeleteObject(HGDIOBJ(old_bold.0));
                         }
+                        SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), Some(LPARAM(0)));
                     }
                 }
-                let _ = InvalidateRect(Some(hwnd), None, true);
                 let _ = RedrawWindow(
                     Some(hwnd),
                     None,
                     None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
                 );
                 return LRESULT(0);
             }

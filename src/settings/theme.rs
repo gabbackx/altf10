@@ -46,6 +46,42 @@ pub(crate) fn scale_px(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
+/// Draw a DPI-aware solid border of `thickness` physical pixels inside `rc`
+/// (unlike `FrameRect`, which stays 1 physical pixel thin on 4K 200% displays).
+pub(crate) unsafe fn draw_border_px(hdc: HDC, rc: RECT, brush: HBRUSH, thickness: i32) {
+    let t = thickness.max(1);
+    unsafe {
+        let top = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: (rc.top + t).min(rc.bottom),
+        };
+        let bot = RECT {
+            left: rc.left,
+            top: (rc.bottom - t).max(rc.top),
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        let left = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: (rc.left + t).min(rc.right),
+            bottom: rc.bottom,
+        };
+        let right = RECT {
+            left: (rc.right - t).max(rc.left),
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        FillRect(hdc, &top, brush);
+        FillRect(hdc, &bot, brush);
+        FillRect(hdc, &left, brush);
+        FillRect(hdc, &right, brush);
+    }
+}
+
 /// Semantic RGB color palette for Dark and Light mode.
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -76,29 +112,30 @@ pub(crate) struct Palette {
 impl Palette {
     pub(crate) fn for_mode(dark: bool) -> Self {
         if dark {
+            // Deep Black OLED (#000000 base) with subtle logo-violet (#6D5BFA / #8B74FF) accents.
             Self {
-                bg: rgb(24, 24, 28),
-                input_bg: rgb(36, 36, 44),
-                banner_bg: rgb(33, 35, 48),
-                tab_active_bg: rgb(42, 44, 58),
-                tab_inactive_bg: rgb(29, 30, 38),
-                tab_hover_bg: rgb(38, 40, 52),
-                tab_pressed_bg: rgb(48, 51, 68),
-                capture_bg: rgb(38, 40, 66),
-                divider: rgb(52, 54, 68),
-                vu_track: rgb(30, 32, 42),
-                vu_border: rgb(64, 68, 86),
-                text: rgb(240, 241, 246),
-                accent: rgb(129, 140, 248),
-                muted: rgb(148, 156, 170),
+                bg: rgb(0, 0, 0),
+                input_bg: rgb(14, 14, 18),
+                banner_bg: rgb(11, 10, 20),
+                tab_active_bg: rgb(20, 17, 36),
+                tab_inactive_bg: rgb(8, 8, 11),
+                tab_hover_bg: rgb(16, 14, 28),
+                tab_pressed_bg: rgb(28, 22, 52),
+                capture_bg: rgb(26, 19, 52),
+                divider: rgb(30, 28, 44),
+                vu_track: rgb(10, 10, 14),
+                vu_border: rgb(48, 42, 74),
+                text: rgb(246, 246, 252),
+                accent: rgb(139, 116, 255),
+                muted: rgb(142, 140, 162),
                 success: rgb(52, 211, 153),
                 warning: rgb(251, 191, 36),
-                focus_ring: rgb(165, 180, 252),
-                timeline_track: rgb(34, 36, 48),
-                timeline_range: rgb(99, 102, 241),
-                timeline_handle: rgb(240, 241, 248),
-                timeline_handle_active: rgb(165, 180, 252),
-                timeline_border: rgb(74, 78, 102),
+                focus_ring: rgb(172, 154, 255),
+                timeline_track: rgb(12, 12, 18),
+                timeline_range: rgb(109, 91, 250),
+                timeline_handle: rgb(246, 246, 252),
+                timeline_handle_active: rgb(172, 154, 255),
+                timeline_border: rgb(62, 52, 108),
             }
         } else {
             Self {
@@ -280,7 +317,7 @@ pub(crate) unsafe fn create_ui_fonts(dpi: i32) -> (HFONT, HFONT) {
     let font_face = preferred_ui_font_face();
     unsafe {
         let font_ui = CreateFontW(
-            -scale_px(13, dpi),
+            -scale_px(14, dpi),
             0,
             0,
             0,
@@ -296,7 +333,7 @@ pub(crate) unsafe fn create_ui_fonts(dpi: i32) -> (HFONT, HFONT) {
             font_face,
         );
         let font_bold = CreateFontW(
-            -scale_px(13, dpi),
+            -scale_px(14, dpi),
             0,
             0,
             0,
@@ -364,8 +401,10 @@ pub(crate) unsafe fn draw_tab_button(
         };
         FillRect(hdc, &rc, bg_brush);
 
-        let accent_h = scale_px(2, dpi).max(2);
+        let border_1 = scale_px(1, dpi).max(1);
+        let accent_h = scale_px(3, dpi).max(2);
         if active {
+            draw_border_px(hdc, rc, theme.vu_border_brush, border_1);
             let bar = RECT {
                 left: rc.left,
                 top: rc.bottom - accent_h,
@@ -374,24 +413,24 @@ pub(crate) unsafe fn draw_tab_button(
             };
             FillRect(hdc, &bar, theme.accent_brush);
         } else if pressed {
-            FrameRect(hdc, &rc, theme.accent_brush);
+            draw_border_px(hdc, rc, theme.accent_brush, border_1);
         } else if hovered {
-            FrameRect(hdc, &rc, theme.vu_border_brush);
+            draw_border_px(hdc, rc, theme.vu_border_brush, border_1);
         } else {
-            FrameRect(hdc, &rc, theme.divider_brush);
+            draw_border_px(hdc, rc, theme.divider_brush, border_1);
         }
 
         // Keyboard focus indicator for `Tab` / arrow-key navigation.
         if (dis.itemState.0 & ODS_FOCUS.0) != 0 {
             let inset = scale_px(2, dpi).max(2);
-            let bottom_inset = if active { accent_h + 1 } else { inset };
+            let bottom_inset = if active { accent_h + border_1 } else { inset };
             let focus_rc = RECT {
                 left: rc.left + inset,
                 top: rc.top + inset,
                 right: (rc.right - inset).max(rc.left + inset + 1),
                 bottom: (rc.bottom - bottom_inset).max(rc.top + inset + 1),
             };
-            FrameRect(hdc, &focus_rc, theme.focus_brush);
+            draw_border_px(hdc, focus_rc, theme.focus_brush, border_1);
         }
 
         let mut text_buf = [0u16; 64];
@@ -456,51 +495,25 @@ pub(crate) unsafe fn draw_hotkey_button(
         };
         FillRect(hdc, &rc, bg_brush);
 
-        // Crisp border: 2px accent when capturing, 2px amber when colliding, 1px subtle otherwise.
+        // Crisp DPI-scaled border: 2px accent when capturing, 2px amber when colliding, 1px subtle otherwise.
+        let border_1 = scale_px(1, dpi).max(1);
         if capturing || colliding {
             let border_brush = if capturing {
                 theme.accent_brush
             } else {
                 theme.warning_brush
             };
-            let border_w = scale_px(2, dpi).max(2);
-            let top_rc = RECT {
-                left: rc.left,
-                top: rc.top,
-                right: rc.right,
-                bottom: (rc.top + border_w).min(rc.bottom),
-            };
-            let bot_rc = RECT {
-                left: rc.left,
-                top: (rc.bottom - border_w).max(rc.top),
-                right: rc.right,
-                bottom: rc.bottom,
-            };
-            let left_rc = RECT {
-                left: rc.left,
-                top: rc.top,
-                right: (rc.left + border_w).min(rc.right),
-                bottom: rc.bottom,
-            };
-            let right_rc = RECT {
-                left: (rc.right - border_w).max(rc.left),
-                top: rc.top,
-                right: rc.right,
-                bottom: rc.bottom,
-            };
-            FillRect(hdc, &top_rc, border_brush);
-            FillRect(hdc, &bot_rc, border_brush);
-            FillRect(hdc, &left_rc, border_brush);
-            FillRect(hdc, &right_rc, border_brush);
+            draw_border_px(hdc, rc, border_brush, scale_px(2, dpi).max(2));
         } else {
-            FrameRect(
+            draw_border_px(
                 hdc,
-                &rc,
+                rc,
                 if hovered || pressed {
                     theme.vu_border_brush
                 } else {
                     theme.divider_brush
                 },
+                border_1,
             );
         }
 
@@ -512,7 +525,7 @@ pub(crate) unsafe fn draw_hotkey_button(
                 right: (rc.right - inset).max(rc.left + inset + 1),
                 bottom: (rc.bottom - inset).max(rc.top + inset + 1),
             };
-            FrameRect(hdc, &focus_rc, theme.focus_brush);
+            draw_border_px(hdc, focus_rc, theme.focus_brush, border_1);
         }
 
         let mut text_buf = [0u16; 96];
