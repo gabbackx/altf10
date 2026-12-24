@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_FAIL, LUID};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
@@ -41,8 +41,12 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{Error, GUID, IUnknown, Interface, Result};
+use windows::core::{Error, GUID, IUnknown, Interface, PCWSTR, Result};
 
 use crate::config::{QualityPreset, RateControlMode, VideoCodecPref};
 use crate::log_info;
@@ -143,6 +147,46 @@ impl Drop for ActivateGuard {
     }
 }
 
+/// Sub-millisecond Win32 waitable timer so MFT event waits sleep ~1 ms instead of
+/// Windows' default 15.6 ms scheduler quantum (which otherwise drops 60 fps clips to ~24 fps).
+struct HighResWaitTimer(HANDLE);
+
+unsafe impl Send for HighResWaitTimer {}
+
+impl HighResWaitTimer {
+    fn new() -> Option<Self> {
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .map(Self)
+        }
+    }
+
+    fn sleep_1ms(&self) {
+        let due_time: i64 = -10_000; // 1 ms in 100-ns relative ticks
+        unsafe {
+            if SetWaitableTimer(self.0, &due_time, 0, None, None, false).is_ok() {
+                let _ = WaitForSingleObject(self.0, INFINITE);
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Drop for HighResWaitTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Asynchronous Media Foundation Hardware MFT video encoder.
 ///
 /// Field declaration order is significant: COM interfaces drop before `_mf_guard`
@@ -167,6 +211,7 @@ pub struct HardwareEncoder {
     pending_need_input: usize,
     last_submitted_pts: Option<i64>,
     last_output_pts: Option<i64>,
+    wait_timer: Option<HighResWaitTimer>,
     _mf_guard: MfGuard,
 }
 
@@ -418,6 +463,7 @@ impl HardwareEncoder {
             pending_need_input: 0,
             last_submitted_pts: None,
             last_output_pts: None,
+            wait_timer: HighResWaitTimer::new(),
             _mf_guard: mf_guard,
         })
     }
@@ -498,6 +544,8 @@ impl HardwareEncoder {
                     }
                     if spins < 4 {
                         thread::yield_now();
+                    } else if let Some(ref timer) = self.wait_timer {
+                        timer.sleep_1ms();
                     } else {
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -598,7 +646,11 @@ impl HardwareEncoder {
                     }
                 }
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    thread::sleep(Duration::from_millis(1));
+                    if let Some(ref timer) = self.wait_timer {
+                        timer.sleep_1ms();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                 }
                 Err(_) => break,
             }

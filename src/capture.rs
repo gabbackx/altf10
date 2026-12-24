@@ -69,7 +69,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread,
     INFINITE, ResetEvent, SetEvent, SetThreadPriority, SetWaitableTimer,
-    THREAD_PRIORITY_BELOW_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
+    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -368,20 +368,20 @@ fn create_d3d11_device(
         }
     }
 
-    // Lowest GPU thread priority (-7) + frame latency 1 so games always preempt VideoProcessorBlt
-    // on WDDM/HAGS and our capture command queue never backs up.
+    // Slightly elevated GPU priority (+1) + frame latency 3 so heavy GPU-bound games at ~99% load
+    // never starve `VideoProcessorBlt` under WDDM/HAGS (keeping clips locked at smooth 60 fps).
     let gpu_prio_ok = device
         .cast::<IDXGIDevice>()
         .ok()
-        .and_then(|dxgi_dev| unsafe { dxgi_dev.SetGPUThreadPriority(-7) }.ok())
+        .and_then(|dxgi_dev| unsafe { dxgi_dev.SetGPUThreadPriority(1) }.ok())
         .is_some();
     let max_lat_ok = device
         .cast::<IDXGIDevice1>()
         .ok()
-        .and_then(|dxgi_dev1| unsafe { dxgi_dev1.SetMaximumFrameLatency(1) }.ok())
+        .and_then(|dxgi_dev1| unsafe { dxgi_dev1.SetMaximumFrameLatency(3) }.ok())
         .is_some();
     log_info!(
-        "D3D11 device tuned for low-impact capture (gpu_priority=-7:{gpu_prio_ok}, max_frame_latency=1:{max_lat_ok})"
+        "D3D11 device tuned for smooth capture (gpu_priority=+1:{gpu_prio_ok}, max_frame_latency=3:{max_lat_ok})"
     );
 
     Ok((device, context))
@@ -2583,9 +2583,10 @@ pub fn run(
     video_reset: Arc<AtomicBool>,
     status: Arc<Mutex<PipelineStatus>>,
 ) {
-    // Keep the video capture/encode thread below normal priority so it never preempts games.
+    // Keep the lightweight pacing/capture thread slightly above normal so foreground CPU load
+    // never causes frame-time jitter or drops below target capture FPS.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     let _com_guard = ComWinRtGuard::init();
