@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
@@ -89,7 +89,7 @@ use crate::log_info;
 use crate::ring::RingBuffer;
 use crate::types::{MonitorInfo, PipelineStatus, VideoCaptureConfig, VideoCodec, VideoFormat};
 
-const NV12_POOL_SIZE: usize = 4;
+const NV12_POOL_SIZE: usize = 8;
 
 /// RAII wrapper around a Win32 kernel `HANDLE` (Event or Waitable Timer).
 struct OwnedHandle(HANDLE);
@@ -657,7 +657,7 @@ impl VideoProcessorConverter {
             OutputFrameRate: rate,
             OutputWidth: dst_w,
             OutputHeight: dst_h,
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
 
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc)? };
@@ -2836,7 +2836,9 @@ fn run_capture_loop(
 
     let mut last_encode_pts: i64 = 0;
     let mut has_encoded = false;
-    let mut next_cfr_tick = clock::now();
+    let mut next_vfr_tick: i64 = 0;
+    let mut cfr_origin_pts: i64 = 0;
+    let mut cfr_frame_idx: i64 = 0;
     let mut fps_window_start = Instant::now();
     let mut fps_encoded_count: u32 = 0;
     let mut last_reported_fps: u32 = 0;
@@ -2871,13 +2873,12 @@ fn run_capture_loop(
         }
 
         if cfg.idle_frame_skip {
-            // Pace to at most `cfg.fps` BEFORE acquiring the next frame so we never hold a
-            // DXGI acquired frame (or WGC pool buffer) across a sleep and avoid double-acquiring.
+            // Pace to at most `cfg.fps` on a drift-free grid BEFORE acquiring the next frame so
+            // timer wake overshoot doesn't accumulate and we never hold a DXGI/WGC frame across sleep.
             if has_encoded {
-                let next_allowed = last_encode_pts + frame_interval;
                 let now = clock::now();
-                if now + 1_000 < next_allowed {
-                    sleep_100ns_with_timer(next_allowed - now, timer, stop);
+                if now + 1_000 < next_vfr_tick {
+                    sleep_100ns_with_timer(next_vfr_tick - now, timer, stop);
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -2941,6 +2942,11 @@ fn run_capture_loop(
                         Ok(true) => {
                             last_encode_pts = pts;
                             has_encoded = true;
+                            if next_vfr_tick == 0 || pts - next_vfr_tick > frame_interval * 2 {
+                                next_vfr_tick = pts + frame_interval;
+                            } else {
+                                next_vfr_tick += frame_interval;
+                            }
                             fps_encoded_count = fps_encoded_count.saturating_add(1);
                         }
                         Ok(false) => {}
@@ -2966,6 +2972,7 @@ fn run_capture_loop(
                             ) {
                                 Ok(true) => {
                                     last_encode_pts = pts;
+                                    next_vfr_tick = pts + frame_interval;
                                     has_encoded = true;
                                 }
                                 Ok(false) => {}
@@ -2990,6 +2997,7 @@ fn run_capture_loop(
                         ) {
                             Ok(true) => {
                                 last_encode_pts = pts;
+                                next_vfr_tick = pts + frame_interval;
                             }
                             Ok(false) => {}
                             Err(e) => {
@@ -3004,14 +3012,30 @@ fn run_capture_loop(
                 CaptureEvent::NeedReset(reason) => return Some(ResetReason::Capture(reason)),
             }
         } else {
-            // Constant frame rate mode using high-resolution waitable timer.
-            let now = clock::now();
-            if now < next_cfr_tick {
-                sleep_100ns_with_timer(next_cfr_tick - now, timer, stop);
-                if stop.load(Ordering::Relaxed) {
-                    break;
+            // Constant frame rate mode using high-resolution waitable timer and exact grid-locked
+            // PTS (`cfr_origin_pts + frame_idx * SECOND / fps`) so the MP4 `stts` table stays
+            // strictly constant (e.g. exact 60.000 fps) without OS-scheduler micro-judder.
+            let target_pts = if has_encoded {
+                let grid_pts = cfr_origin_pts + (cfr_frame_idx * SECOND) / fps as i64;
+                let now = clock::now();
+                if now < grid_pts {
+                    sleep_100ns_with_timer(grid_pts - now, timer, stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
-            }
+                let after_sleep = clock::now();
+                if after_sleep - grid_pts > frame_interval * 4 {
+                    // Resync grid to QPC after a real stall (e.g. alt-tab / mode hiccup) to keep A/V locked.
+                    cfr_origin_pts = after_sleep;
+                    cfr_frame_idx = 0;
+                    after_sleep
+                } else {
+                    grid_pts
+                }
+            } else {
+                clock::now()
+            };
 
             let poll_ms = if has_encoded { 0 } else { 50 };
             let ev = backend.acquire(poll_ms);
@@ -3045,7 +3069,13 @@ fn run_capture_loop(
                         return Some(ResetReason::Capture(reason));
                     }
 
-                    let pts = clock::now();
+                    let pts = if has_encoded {
+                        target_pts
+                    } else {
+                        cfr_origin_pts = clock::now();
+                        cfr_frame_idx = 0;
+                        cfr_origin_pts
+                    };
                     match convert_and_encode_frame(
                         backend,
                         session,
@@ -3060,6 +3090,7 @@ fn run_capture_loop(
                         Ok(true) => {
                             last_encode_pts = pts;
                             has_encoded = true;
+                            cfr_frame_idx += 1;
                             fps_encoded_count = fps_encoded_count.saturating_add(1);
                         }
                         Ok(false) => {}
@@ -3069,7 +3100,9 @@ fn run_capture_loop(
                 CaptureEvent::Timeout => {
                     if !has_encoded {
                         if session.converter.last_nv12().is_some() {
-                            let pts = clock::now();
+                            cfr_origin_pts = clock::now();
+                            cfr_frame_idx = 0;
+                            let pts = cfr_origin_pts;
                             match encode_keepalive_frame(
                                 session,
                                 pts,
@@ -3082,6 +3115,7 @@ fn run_capture_loop(
                                 Ok(true) => {
                                     last_encode_pts = pts;
                                     has_encoded = true;
+                                    cfr_frame_idx += 1;
                                     fps_encoded_count = fps_encoded_count.saturating_add(1);
                                 }
                                 Ok(false) => {}
@@ -3094,7 +3128,7 @@ fn run_capture_loop(
                             }
                         }
                     } else {
-                        let pts = clock::now();
+                        let pts = target_pts;
                         match encode_keepalive_frame(
                             session,
                             pts,
@@ -3106,6 +3140,7 @@ fn run_capture_loop(
                         ) {
                             Ok(true) => {
                                 last_encode_pts = pts;
+                                cfr_frame_idx += 1;
                                 fps_encoded_count = fps_encoded_count.saturating_add(1);
                             }
                             Ok(false) => {}
@@ -3119,16 +3154,6 @@ fn run_capture_loop(
                     }
                 }
                 CaptureEvent::NeedReset(reason) => return Some(ResetReason::Capture(reason)),
-            }
-
-            if has_encoded {
-                next_cfr_tick += frame_interval;
-                let after = clock::now();
-                if after - next_cfr_tick > frame_interval * 2 {
-                    next_cfr_tick = after;
-                }
-            } else {
-                next_cfr_tick = clock::now();
             }
         }
 

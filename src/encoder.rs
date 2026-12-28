@@ -361,7 +361,9 @@ impl HardwareEncoder {
             } else {
                 let _ = unsafe { mft_attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
             }
-            let _ = unsafe { mft_attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+            // Disable low-latency mode for local replay recording so NVENC/AMF/QSV can use
+            // full rate-control quality optimizations (lookahead, adaptive quantization).
+            let _ = unsafe { mft_attrs.SetUINT32(&MF_LOW_LATENCY, 0) };
         }
 
         // Bind IMFDXGIDeviceManager so NV12/P010 D3D11 textures stay 100% on GPU.
@@ -582,7 +584,7 @@ impl HardwareEncoder {
             unsafe {
                 sample.AddBuffer(&buffer)?;
             }
-            if self.input_sample_cache.len() >= 8 {
+            if self.input_sample_cache.len() >= 12 {
                 self.input_sample_cache.clear();
             }
             self.input_sample_cache.push((tex_ptr, sample));
@@ -1180,7 +1182,7 @@ fn configure_codec_api(api: &ICodecAPI, params: &EncoderParams, encoder_name: &s
                 params.bitrate_bps,
                 "MeanBitRate",
             );
-            let max_bitrate = params.bitrate_bps.saturating_mul(3) / 2;
+            let max_bitrate = params.bitrate_bps.saturating_mul(2);
             set_codec_u32(
                 api,
                 &CODECAPI_AVEncCommonMaxBitRate,
@@ -1233,7 +1235,7 @@ fn configure_codec_api(api: &ICodecAPI, params: &EncoderParams, encoder_name: &s
         0,
         "DefaultBPictureCount",
     );
-    set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true, "LowLatencyMode");
+    set_codec_bool(api, &CODECAPI_AVLowLatencyMode, false, "LowLatencyMode");
 
     log_info!(
         "Configured ICodecAPI for '{encoder_name}' (gop={gop_frames}, qvs={})",
